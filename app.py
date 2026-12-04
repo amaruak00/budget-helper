@@ -48,6 +48,7 @@ def ai_호출(프롬프트, 재시도=3):
             time.sleep(10 * (번째 + 1))
     return "(AI 사용량 제한에 걸렸습니다. 1분쯤 뒤에 다시 눌러 주세요.)"
 
+
 def json_추출(답):
     """AI의 답에서 JSON 부분만 꺼내 파이썬 자료로 바꾼다."""
     시작 = min([i for i in (답.find("["), 답.find("{")) if i >= 0])
@@ -218,4 +219,187 @@ def 패턴_찾기(표, 급증배수=급증배수, 쏠림비율=쏠림비율, 고
     표["쏠림"] = 표["가맹점"].isin(비중[비중 >= 쏠림비율].index)
     표["고액"] = 표["금액"] >= 고액기준
     시 = 표["사용시각"].astype(str).str[:2].astype(int)
-    표["심야"] =
+    표["심야"] = (시 >= 23) | (시 < 5)
+    표["신호수"] = 표[["급증", "쏠림", "고액", "심야"]].sum(axis=1)
+    return 표
+
+
+def 정기결제_찾기(표, 최소개월=3):
+    """같은 가게, 같은 금액이 매달 같은 날 한 번씩 나간 결제를 찾는다 (구독 후보)."""
+    묶음 = (표.assign(일=표["사용일자"].dt.day).groupby(["가맹점", "금액"])
+              .agg(개월수=("월", "nunique"), 건수=("월", "count"), 결제일수=("일", "nunique")).reset_index())
+    후보 = 묶음[(묶음["개월수"] >= 최소개월) & (묶음["개월수"] == 묶음["건수"]) & (묶음["결제일수"] <= 2)]
+    후보 = 후보.assign(연간합계=후보["금액"] * 후보["개월수"]).sort_values("연간합계", ascending=False)
+    return 후보.reset_index(drop=True)
+
+
+def 차트_점(표):
+    그림표 = 표.assign(구분=np.where(표["신호수"] >= 2, "신호 2개 이상", "그 외"))
+    return px.scatter(그림표, x="사용일자", y="금액", color="구분", hover_data=["가맹점", "카테고리", "사용시각"],
+                      color_discrete_map={"신호 2개 이상": "red", "그 외": "lightgray"}, title="결제별 금액 (세로축 로그 눈금)", log_y=True)
+
+
+보이는열 = ["사용일자", "사용시각", "가맹점", "카테고리", "금액", "급증", "쏠림", "고액", "심야", "신호수"]
+
+
+def ai_코멘트(신호표, 건수=5):
+    """신호가 많은 결제 몇 건에 한 번의 AI 호출로 코멘트를 붙인다."""
+    신호표 = 신호표.copy()
+    신호표["AI 코멘트"] = ""
+    목록 = "\n".join(
+        f"{번호}. {행.가맹점}({행.카테고리}) / {행.사용일자} {행.사용시각} / {행.금액:,}원 / 신호: "
+        + ", ".join(규칙 for 규칙 in ["급증", "쏠림", "고액", "심야"] if getattr(행, 규칙))
+        for 번호, 행 in enumerate(신호표.head(건수).itertuples(index=False), start=1))
+    프롬프트 = f"""당신은 친절한 가계부 코치입니다. 아래 결제마다 한두 문장 코멘트를 쓰세요.
+신호의 뜻: 급증=그 카테고리 월 지출이 전월의 {급증배수}배 이상, 쏠림=한 가게에 전체 지출의 {쏠림비율:.0%} 이상, 고액={고액기준:,}원 이상, 심야=밤 11시~새벽 5시
+
+조건
+- 왜 눈여겨볼 만한지, 다음 달에 해 볼 만한 작은 실천 하나
+- 나무라지 않고 응원하는 말투
+- 아래 형식의 JSON 배열로만 답하기: [{{"번호": 1, "코멘트": "..."}}]
+
+결제 목록
+{목록}
+"""
+    try:
+        for 항목 in json_추출(ai_호출(프롬프트)):
+            신호표.iloc[int(항목["번호"]) - 1, 신호표.columns.get_loc("AI 코멘트")] = 항목["코멘트"]
+    except Exception:
+        신호표.iloc[0, 신호표.columns.get_loc("AI 코멘트")] = "(AI 코멘트를 받지 못했습니다. 다시 눌러 주세요)"
+    return 신호표
+
+
+def 분석하기(파일):
+    """카드 명세서 → 카테고리 요약, 신호가 있는 결제(+AI 코멘트), 정기 결제 후보, 차트"""
+    if 파일 is None:
+        raise gr.Error("파일을 먼저 올려 주세요")
+    표 = pd.read_excel(경로(파일))
+    표["사용일자"] = pd.to_datetime(표["사용일자"])
+    표["월"] = 표["사용일자"].dt.month
+    표 = 패턴_찾기(표)
+    신호표 = 표[표["신호수"] >= 1].sort_values(["신호수", "금액"], ascending=False)[보이는열]
+    신호표["사용일자"] = 신호표["사용일자"].dt.strftime("%Y-%m-%d")
+    return 카테고리_요약(표), ai_코멘트(신호표), 정기결제_찾기(표), 차트_점(표)
+
+
+# ───────────────────────── 탭 3: 뉴스 (5일차) ─────────────────────────
+def 뉴스_수집(키워드, 건수=20):
+    주소 = "https://news.google.com/rss/search?q=" + urllib.parse.quote(키워드) + "&hl=ko&gl=KR&ceid=KR:ko"
+    행들 = []
+    for 글 in feedparser.parse(주소).entries:
+        언론사 = 글.get("source", {}).get("title", "")
+        제목 = 글.title[: -len(언론사) - 3] if 언론사 and 글.title.endswith(" - " + 언론사) else 글.title
+        발행 = pd.Timestamp(*글.published_parsed[:6]) if 글.get("published_parsed") else pd.NaT
+        행들.append({"제목": 제목, "언론사": 언론사, "발행일": 발행, "링크": 글.link})
+    표 = pd.DataFrame(행들, columns=["제목", "언론사", "발행일", "링크"])
+    return 표.sort_values("발행일", ascending=False).head(int(건수)).reset_index(drop=True)
+
+
+분류값 = ["기술·제품", "정책·제도", "산업·경제", "생활·문화", "기타"]
+
+
+def 뉴스_분류(표):
+    표 = 표.copy()
+    if 표.empty:
+        return 표
+    목록 = "\n".join(f"{번호}. {제목}" for 번호, 제목 in enumerate(표["제목"], start=1))
+    프롬프트 = f"""아래 기사 제목마다 값을 정해 JSON 배열로만 답하세요.
+형식: [{{"번호": 1, "한줄정리": "...", "분류": "...", "키워드": ["...", "..."]}}]
+- 한줄정리: 제목을 20자 안팎으로 정리 (제목에 없는 내용은 덧붙이지 않기)
+- 분류: {분류값} 중 하나
+- 키워드: 2개
+
+기사 제목
+{목록}
+"""
+    답 = ai_호출(프롬프트)
+    try:
+        결과 = pd.DataFrame(json_추출(답)).set_index("번호")
+        결과.index = 결과.index.astype(int) - 1
+        표["한줄정리"] = 결과["한줄정리"]
+        표["분류"] = 결과["분류"].where(결과["분류"].isin(분류값), "기타")
+        표["키워드"] = 결과["키워드"].apply(lambda 값: ", ".join(값) if isinstance(값, list) else str(값))
+    except Exception as 오류:
+        print("JSON 해석 실패:", 오류)
+        print(답)
+    return 표
+
+
+def 뉴스_실행(키워드, 건수):
+    if not 키워드 or not 키워드.strip():
+        raise gr.Error("키워드를 입력해 주세요")
+    표 = 뉴스_분류(뉴스_수집(키워드.strip(), 건수))
+    저장 = os.path.join(tempfile.mkdtemp(), "뉴스요약.xlsx")
+    표.to_excel(저장, index=False)
+    보기 = 표.copy()
+    보기["발행일"] = 보기["발행일"].astype(str)
+    return 보기, 저장
+
+
+# ───────────────────────── 탭 4: 상담 (5일차 심화) ─────────────────────────
+def 상담_자료(표):
+    표 = 표.copy()
+    표["사용일자"] = pd.to_datetime(표["사용일자"])
+    표["월"] = 표["사용일자"].dt.month
+    return "\n\n".join([
+        "[카테고리별 1년 지출]\n" + 카테고리_요약(표).to_string(index=False),
+        "[월별 지출]\n" + 표.groupby("월")["금액"].sum().to_string(),
+        "[많이 쓴 가게 10곳]\n" + 가맹점_요약(표).head(10).to_string(index=False),
+        "[매달 나가는 정기 결제]\n" + 정기결제_찾기(표).to_string(index=False),
+    ])
+
+
+기본자료글 = 상담_자료(pd.read_excel(os.path.join(예시폴더, "카드명세서.xlsx")))
+
+
+def 상담(질문, 기록, 파일=None):
+    자료글 = 상담_자료(pd.read_excel(경로(파일))) if 파일 else 기본자료글
+    프롬프트 = f"""당신은 친절한 가계부 상담사입니다. 아래 자료만 근거로 답하세요.
+{상담_조건}
+
+{자료글}
+
+질문: {질문}"""
+    return ai_호출(프롬프트).strip()
+
+
+# ───────────────────────── 화면 ─────────────────────────
+with gr.Blocks(title=앱_제목, theme=gr.themes.Soft()) as 앱:
+    gr.Markdown(f"# {앱_제목}\n가상 자료 전용 실습 도구입니다. **실제 개인 금융 자료를 올리지 않습니다.**")
+    with gr.Tab("월간 리포트"):
+        리포트파일 = gr.File(label="카드 내역 엑셀 (예: 카드내역_2025_11.xlsx)")
+        리포트버튼 = gr.Button("리포트 만들기", variant="primary")
+        리포트결과 = gr.File(label="리포트 내려받기")
+        리포트버튼.click(리포트_탭, inputs=리포트파일, outputs=리포트결과)
+    with gr.Tab("소비 패턴"):
+        명세서파일 = gr.File(label="카드 명세서 엑셀 (카드명세서.xlsx)")
+        분석버튼 = gr.Button("분석하기", variant="primary")
+        분류결과 = gr.Dataframe(label="카테고리별 지출")
+        신호결과 = gr.Dataframe(label="눈여겨볼 결제")
+        정기결과 = gr.Dataframe(label="정기 결제 (구독 후보)")
+        차트결과 = gr.Plot()
+        분석버튼.click(분석하기, inputs=명세서파일, outputs=[분류결과, 신호결과, 정기결과, 차트결과])
+    with gr.Tab("뉴스"):
+        키워드칸 = gr.Textbox(label="키워드", value=뉴스_기본키워드)
+        건수칸 = gr.Slider(5, 30, value=20, step=1, label="건수")
+        수집버튼 = gr.Button("수집하기", variant="primary")
+        뉴스표 = gr.Dataframe()
+        뉴스엑셀 = gr.File(label="엑셀 내려받기")
+        수집버튼.click(뉴스_실행, inputs=[키워드칸, 건수칸], outputs=[뉴스표, 뉴스엑셀])
+    with gr.Tab("상담"):
+        gr.Markdown("카드 명세서를 올리면 그 자료로, 올리지 않으면 예시 자료로 답합니다.")
+        상담파일 = gr.File(label="카드 명세서 엑셀 (선택)")
+        gr.ChatInterface(fn=상담, additional_inputs=[상담파일],
+                         examples=[["11월에 왜 이렇게 많이 썼어?", None], ["매달 나가는 돈을 줄이려면?", None], ["카페에 1년에 얼마 썼어?", None]])
+    with gr.Tab("예시 자료"):
+        gr.Markdown("실습용 가상 자료입니다. 내려받아 다른 탭에 올려 보세요.")
+        gr.File(value=예시파일, label="예시 파일", file_count="multiple", interactive=False)
+
+if __name__ == "__main__":
+    비밀번호 = os.environ.get("APP_PASSWORD")
+    앱.launch(
+        server_name="0.0.0.0",
+        server_port=int(os.environ.get("PORT", 7860)),
+        auth=(os.environ.get("APP_USER", "user"), 비밀번호) if 비밀번호 else None,
+        allowed_paths=[예시폴더],
+    )
