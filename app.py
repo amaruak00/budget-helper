@@ -29,20 +29,23 @@ AI_모델 = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 
 def ai_호출(프롬프트, 재시도=3):
     """환경 변수 GOOGLE_API_KEY로 Gemini를 부른다. 사용량 제한에 걸리면 잠시 기다렸다 다시 시도한다."""
+    global _클라이언트
     키 = os.environ.get("GOOGLE_API_KEY")
     if not 키:
         return "(AI 키가 설정되지 않아 AI 문장을 만들지 못했습니다. 서버 환경 변수 GOOGLE_API_KEY를 확인하세요.)"
     from google import genai
+    if _클라이언트 is None:
+        _클라이언트 = genai.Client(api_key=키)       # 변수에 담아 두어야 연결이 닫히지 않는다
     for 번째 in range(재시도):
         try:
-            return genai.Client(api_key=키).models.generate_content(model=AI_모델, contents=프롬프트).text
+            응답 = _클라이언트.models.generate_content(model=AI_모델, contents=프롬프트)
+            return 응답.text or "(AI가 빈 답을 보냈습니다. 다시 눌러 주세요.)"
         except Exception as 오류:
             글 = str(오류).lower()
             if not any(단어 in 글 for 단어 in ["429", "quota", "rate", "resource_exhausted", "exhausted"]):
                 return f"(AI 호출 중 오류가 났습니다: {str(오류)[:100]})"
             time.sleep(10 * (번째 + 1))
     return "(AI 사용량 제한에 걸렸습니다. 1분쯤 뒤에 다시 눌러 주세요.)"
-
 
 def json_추출(답):
     """AI의 답에서 JSON 부분만 꺼내 파이썬 자료로 바꾼다."""
