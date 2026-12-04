@@ -1,0 +1,8 @@
+gradio==6.31.0
+pandas==3.0.6
+numpy==2.5.4
+openpyxl==3.1.5
+python-docx==1.2.0
+plotly==7.1.0
+feedparser==6.0.14
+google-genai==3.3.0
